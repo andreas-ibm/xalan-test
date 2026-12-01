@@ -1,0 +1,270 @@
+#!/bin/bash
+#
+# xalan-compare - check that a change to xalan-java fixes what it should and
+# breaks nothing, by running the xalan-test suites against two xalan-java
+# builds ("baseline" = without your change, "fixed" = with it) and comparing
+# the results test by test.
+#
+# Run `compare/xalan-compare help` for usage, or read compare/README.md.
+
+set -u
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/config.sh"
+
+RUNS="$COMPARE_DIR/runs"
+MVN_GOALS=(clean package -DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip=true)
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+ok()   { printf '  [ ok ] %s\n' "$*"; }
+warn() { printf '  [WARN] %s\n' "$*"; PROBLEMS_WARN=$((PROBLEMS_WARN+1)); }
+bad()  { printf '  [FAIL] %s\n' "$*"; PROBLEMS_FAIL=$((PROBLEMS_FAIL+1)); }
+PROBLEMS_WARN=0
+PROBLEMS_FAIL=0
+
+usage() {
+  cat <<EOF
+xalan-compare - regression check for a xalan-java change, using the xalan-test suites
+
+USAGE
+  compare/xalan-compare <command> [options]
+
+EVERYDAY COMMANDS
+  test              Rebuild your xalan-java, run the tests, and show the verdict.
+                    (This is the one to use after you change xalan-java.)
+                    Add --skip-build if xalan-java is already built.
+  report            Show the verdict again from the last saved results.
+
+SET-UP / DIAGNOSTICS
+  check             Check that everything needed is in place and say what to fix.
+  setup-baseline [commit]
+                    One-off: create the clean "baseline" xalan-java checkout
+                    and build it. Default commit: where your branch left
+                    upstream master.
+  build             Rebuild your xalan-java (the "fixed" side).
+
+STEP-BY-STEP (what 'test' does for you)
+  run [what]        Run the test suites. 'what' is one of:
+                      auto      (default) the fixed stages, plus any baseline
+                                stage that has no saved results yet
+                      fixed     t0f t1f   - after changing xalan-java
+                      baseline  t0b t1b   - after adding/changing tests
+                      all       all four stages (about 8 minutes)
+                      or a list of stages, e.g.  t1b t1f
+
+HOUSEKEEPING
+  clean [all]       Delete the scratch copies (work/). With 'all', also delete
+                    the saved results (runs/).
+  help              This text.
+
+WHERE THINGS ARE (override with env vars or compare/config.local.sh)
+  your xalan-java   XALAN_JAVA           = $XALAN_JAVA
+  baseline          XALAN_JAVA_BASELINE  = $XALAN_JAVA_BASELINE
+  Java 8 JDK        JAVA_HOME            = ${JAVA_HOME:-(not set)}
+EOF
+}
+
+# --- helpers -----------------------------------------------------------
+
+need_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+jar_age_hint() {   # newest source file newer than the jar? -> prints its path
+  local xj=$1
+  [ -f "$xj/build/xalan.jar" ] || return 0
+  find "$xj/xalan/src" "$xj/serializer/src" -type f -newer "$xj/build/xalan.jar" -print -quit 2>/dev/null
+}
+
+xj_describe() {
+  local xj=$1
+  local br; br=$(git -C "$xj" branch --show-current 2>/dev/null)
+  local sha; sha=$(git -C "$xj" log --oneline -1 2>/dev/null)
+  say "         ${br:+branch $br, }commit: ${sha:-unknown}"
+}
+
+# Fix up the ant.jar symlinks that `mvn clean` removes (build.sh needs them)
+restore_ant_links() {
+  local xj=$1 a l
+  a=$(ls "$xj"/lib/ant-[0-9]*.jar 2>/dev/null | head -1)
+  l=$(ls "$xj"/lib/ant-launcher-[0-9]*.jar 2>/dev/null | head -1)
+  [ -n "$a" ] && ln -sf "$(basename "$a")" "$xj/lib/ant.jar"
+  [ -n "$l" ] && ln -sf "$(basename "$l")" "$xj/lib/ant-launcher.jar"
+  return 0
+}
+
+build_xalan_java() {   # build_xalan_java <dir>
+  local xj=$1
+  need_cmd mvn || die "maven (mvn) not found on PATH"
+  local offline=(); [ "$XALAN_MVN_OFFLINE" = 1 ] && offline=(-o)
+  say "Building $xj (this takes a few minutes)..."
+  local log="$COMPARE_DIR/build-$(basename "$xj").log" start=$SECONDS
+  # Maven runs with MVN_JAVA_HOME (see config.sh), because a Java 8 that ships its own
+  # copy of Xalan on the boot path breaks compiling xalan's unit tests.
+  local mvn_env=(); [ -n "$MVN_JAVA_HOME" ] && mvn_env=(env "JAVA_HOME=$MVN_JAVA_HOME" "PATH=$MVN_JAVA_HOME/bin:$PATH")
+  if ! ( cd "$xj" && "${mvn_env[@]}" mvn "${offline[@]}" "${MVN_GOALS[@]}" ) > "$log" 2>&1; then
+    tail -n 25 "$log"
+    die "build failed. Full log: $log
+       (If maven complains it cannot download something, try: XALAN_MVN_OFFLINE=0 $0 ${CMD:-build})"
+  fi
+  restore_ant_links "$xj"
+  [ -f "$xj/build/xalan.jar" ] || die "build finished but $xj/build/xalan.jar is missing. See $log"
+  say "Build OK in $((SECONDS-start))s. $(ls -l --time-style=long-iso "$xj/build/xalan.jar" | awk '{print $6, $7}') xalan.jar"
+}
+
+# --- commands ----------------------------------------------------------
+
+cmd_check() {
+  say "Checking the set-up..."
+  say
+  say "Tools"
+  for c in git rsync tar python3; do
+    if need_cmd "$c"; then ok "$c"; else bad "$c not found - please install it"; fi
+  done
+  if need_cmd mvn; then ok "mvn"; else warn "mvn not found (only needed for 'build' and 'setup-baseline')"; fi
+
+  say; say "Java 8 (JAVA_HOME=${JAVA_HOME:-not set})"
+  if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    local v; v=$("$JAVA_HOME/bin/java" -version 2>&1 | head -1)
+    case "$v" in
+      *\"1.8*|*\"8.*|*\"8\"*) ok "$v" ;;
+      *) bad "that does not look like Java 8: $v   (point JAVA_HOME at a Java 8 JDK)" ;;
+    esac
+    [ -f "$JAVA_HOME/lib/tools.jar" ] && ok "tools.jar present" || bad "$JAVA_HOME/lib/tools.jar missing - need a JDK, not a JRE"
+  else
+    bad "no java at JAVA_HOME. Set JAVA_HOME to a Java 8 JDK (or put it in compare/config.local.sh)"
+  fi
+
+  say; say "Fixed xalan-java ($XALAN_JAVA)"
+  if [ -d "$XALAN_JAVA" ]; then
+    ok "directory exists"; xj_describe "$XALAN_JAVA"
+    if [ -f "$XALAN_JAVA/build/xalan.jar" ]; then
+      ok "build/xalan.jar built $(ls -l --time-style=long-iso "$XALAN_JAVA/build/xalan.jar" | awk '{print $6, $7}')"
+      local newer; newer=$(jar_age_hint "$XALAN_JAVA")
+      [ -n "$newer" ] && warn "source changed since the jar was built (e.g. ${newer#$XALAN_JAVA/}) - run 'xalan-compare build'"
+    else
+      bad "build/xalan.jar missing - run 'xalan-compare build'"
+    fi
+  else
+    bad "not found - set XALAN_JAVA to your xalan-java checkout"
+  fi
+
+  say; say "Baseline xalan-java ($XALAN_JAVA_BASELINE)"
+  if [ -d "$XALAN_JAVA_BASELINE" ]; then
+    ok "directory exists"; xj_describe "$XALAN_JAVA_BASELINE"
+    [ -f "$XALAN_JAVA_BASELINE/build/xalan.jar" ] && ok "build/xalan.jar present" || bad "build/xalan.jar missing - rebuild it, or delete the directory and run 'xalan-compare setup-baseline'"
+  else
+    bad "not found - run 'xalan-compare setup-baseline'"
+  fi
+
+  say; say "Saved results ($RUNS)"
+  local s
+  for s in t0b t1b t0f t1f; do
+    if [ -d "$RUNS/$s" ]; then
+      local when; when=$(date -r "$RUNS/$s" '+%Y-%m-%d %H:%M')
+      if [ "${s: -1}" = f ] && [ -f "$XALAN_JAVA/build/xalan.jar" ] && [ "$XALAN_JAVA/build/xalan.jar" -nt "$RUNS/$s" ]; then
+        warn "$s from $when is OLDER than your xalan.jar - re-run: xalan-compare run fixed"
+      else
+        ok "$s from $when"
+      fi
+    else
+      say "  [ -- ] $s not run yet"
+    fi
+  done
+
+  say
+  if [ "$PROBLEMS_FAIL" -gt 0 ]; then say "$PROBLEMS_FAIL problem(s) must be fixed before running tests."; return 1; fi
+  if [ "$PROBLEMS_WARN" -gt 0 ]; then say "Usable, with $PROBLEMS_WARN warning(s)."; else say "All good."; fi
+}
+
+cmd_build() {
+  [ -d "$XALAN_JAVA" ] || die "xalan-java not found at $XALAN_JAVA (set XALAN_JAVA)"
+  build_xalan_java "$XALAN_JAVA"
+}
+
+cmd_setup_baseline() {
+  local commit=${1:-}
+  [ -d "$XALAN_JAVA/.git" ] || [ -f "$XALAN_JAVA/.git" ] || die "xalan-java not found at $XALAN_JAVA (set XALAN_JAVA)"
+  [ -e "$XALAN_JAVA_BASELINE" ] && die "$XALAN_JAVA_BASELINE already exists.
+       To start over, remove it first:
+         git -C $XALAN_JAVA worktree remove --force $XALAN_JAVA_BASELINE"
+  if [ -z "$commit" ]; then
+    local r
+    for r in upstream/master origin/master master; do
+      commit=$(git -C "$XALAN_JAVA" merge-base HEAD "$r" 2>/dev/null) && [ -n "$commit" ] && break
+      commit=
+    done
+    [ -n "$commit" ] || die "could not work out a baseline commit; pass one: xalan-compare setup-baseline <commit>"
+  fi
+  say "Creating baseline worktree at $XALAN_JAVA_BASELINE from $(git -C "$XALAN_JAVA" log --oneline -1 "$commit")"
+  git -C "$XALAN_JAVA" worktree add --detach "$XALAN_JAVA_BASELINE" "$commit" || die "git worktree add failed"
+  build_xalan_java "$XALAN_JAVA_BASELINE"
+}
+
+# Which stages does `run <what>` mean?
+resolve_stages() {
+  STAGES=()
+  case "${1:-auto}" in
+    all)      STAGES=(t0b t1b t0f t1f) ;;
+    fixed)    STAGES=(t0f t1f) ;;
+    baseline) STAGES=(t0b t1b) ;;
+    auto)
+      local s
+      for s in t0b t1b; do [ -d "$RUNS/$s" ] || STAGES+=("$s"); done
+      STAGES+=(t0f t1f) ;;
+    t0b|t1b|t0f|t1f) STAGES=("$@") ;;
+    *) die "don't know what '$1' means. Try: auto, fixed, baseline, all, or stage names like t1b t1f" ;;
+  esac
+}
+
+cmd_run() {
+  resolve_stages "$@"
+  [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ] || die "JAVA_HOME is '${JAVA_HOME:-unset}', no java there (run 'xalan-compare check')"
+  need_cmd rsync || die "rsync not found"
+  local s needs_base=0 needs_fixed=0
+  for s in "${STAGES[@]}"; do [ "${s: -1}" = b ] && needs_base=1 || needs_fixed=1; done
+  [ $needs_base = 1 ] && { [ -f "$XALAN_JAVA_BASELINE/build/xalan.jar" ] || die "baseline xalan-java is not built. Run: xalan-compare setup-baseline"; }
+  [ $needs_fixed = 1 ] && { [ -f "$XALAN_JAVA/build/xalan.jar" ] || die "your xalan-java is not built. Run: xalan-compare build"; }
+  if [ $needs_fixed = 1 ]; then
+    local newer; newer=$(jar_age_hint "$XALAN_JAVA")
+    [ -n "$newer" ] && say "NOTE: ${newer#$XALAN_JAVA/} is newer than build/xalan.jar - you may be testing an old build ('xalan-compare build' rebuilds it)."
+  fi
+  say "Running stages: ${STAGES[*]}  (about $(( ${#STAGES[@]} * 2 )) minutes)"
+  "$COMPARE_DIR/run-matrix.sh" "${STAGES[@]}"
+}
+
+cmd_report() {
+  need_cmd python3 || die "python3 not found"
+  [ -d "$RUNS" ] || die "no saved results yet. Run: xalan-compare run all"
+  python3 "$COMPARE_DIR/compare.py" 2>&1 | tee "$RUNS/report.txt"
+  local rc=${PIPESTATUS[0]}
+  say
+  say "(Full report saved to $RUNS/report.txt)"
+  return "$rc"
+}
+
+cmd_test() {
+  local skip=0
+  [ "${1:-}" = "--skip-build" ] && skip=1
+  [ $skip = 0 ] && cmd_build
+  cmd_run auto || die "the test run failed; see messages above"
+  say
+  cmd_report
+}
+
+cmd_clean() {
+  rm -rf "$COMPARE_DIR/work" "$COMPARE_DIR"/build-*.log
+  say "Removed scratch copies (work/)."
+  if [ "${1:-}" = all ]; then rm -rf "$RUNS"; say "Removed saved results (runs/)."; fi
+}
+
+CMD=${1:-help}; [ $# -gt 0 ] && shift
+case "$CMD" in
+  check)           cmd_check ;;
+  build)           cmd_build ;;
+  setup-baseline)  cmd_setup_baseline "$@" ;;
+  run)             cmd_run "$@" ;;
+  report)          cmd_report ;;
+  test)            cmd_test "$@" ;;
+  clean)           cmd_clean "$@" ;;
+  help|-h|--help)  usage ;;
+  *) usage; echo; die "unknown command '$CMD'" ;;
+esac

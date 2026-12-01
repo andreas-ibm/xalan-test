@@ -10,3 +10,9 @@ target/
 # IntelliJ IDEA
 .idea/
 *.iml
+
+# xalan-compare scratch output and personal settings
+compare/runs/
+compare/work/
+compare/build-*.log
+compare/config.local.sh
